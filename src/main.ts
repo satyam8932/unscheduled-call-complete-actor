@@ -349,8 +349,8 @@ async function searchContacts(page: Page, query: string, label: string): Promise
             const input = page.locator(SEARCH_INPUT).first();
             // A reload before this point is harmless: the popup is open on the new page.
             reloaded = false;
-            await input.click({ timeout: 10000 });
-            await input.fill('', { timeout: 10000 });
+            await input.click();
+            await input.fill('');
             await page.keyboard.type(query, { delay: 30 });
 
             log.info('Waiting for search results...');
