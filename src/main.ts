@@ -5,7 +5,9 @@ import { existsSync, writeFileSync } from 'node:fs';
 
 interface ActorInput {
     subAccountUrl: string;
-    leadName: string;
+    contactId?: string | null;
+    phone?: string | null;
+    leadName?: string | null;
     storageState?: any;
     loginMode?: boolean;
     screenshotOnly?: boolean;
@@ -318,15 +320,20 @@ function pickBestResult(titles: string[], leadName: string): number {
     return -1;
 }
 
-async function searchAndClickLead(page: Page, leadName: string): Promise<boolean> {
+/** Types a query into global search, selects the Contacts pill and reads the contact rows. */
+async function searchContacts(
+    page: Page,
+    query: string,
+    label: string,
+): Promise<{ titles: string[]; pillSelected: boolean }> {
     await page.waitForTimeout(1000);
     await openGlobalSearch(page);
 
-    log.info('Search popup visible, typing lead name...');
+    log.info(`Search popup visible, typing ${label}...`);
     const input = page.locator(SEARCH_INPUT).first();
     await input.click();
     await input.fill('');
-    await page.keyboard.type(leadName, { delay: 30 });
+    await page.keyboard.type(query, { delay: 30 });
 
     log.info('Waiting for search results...');
     await page.waitForTimeout(1500);
@@ -334,6 +341,11 @@ async function searchAndClickLead(page: Page, leadName: string): Promise<boolean
 
     const titles = await readStableResults(page);
     titles.forEach((t, i) => log.info(`Search result [${i}]: "${t.substring(0, 60)}"`));
+    return { titles, pillSelected };
+}
+
+async function searchAndClickLead(page: Page, leadName: string): Promise<boolean> {
+    const { titles, pillSelected } = await searchContacts(page, leadName, 'lead name');
 
     if (titles.length === 0) {
         const note = pillSelected ? '' : ' (Contacts pill not selected)';
@@ -347,7 +359,11 @@ async function searchAndClickLead(page: Page, leadName: string): Promise<boolean
         return false;
     }
     log.info(`Best match at index ${bestIdx}: "${titles[bestIdx]}"`);
+    await clickSearchResult(page, titles, bestIdx);
+    return true;
+}
 
+async function clickSearchResult(page: Page, titles: string[], bestIdx: number): Promise<void> {
     const startUrl = page.url();
     await retry(
         async () => {
@@ -387,7 +403,6 @@ async function searchAndClickLead(page: Page, leadName: string): Promise<boolean
     );
 
     log.info(`Lead page opened: ${page.url()}`);
-    return true;
 }
 
 interface ScrollMetrics {
@@ -634,6 +649,32 @@ async function scrollConversationToBottom(page: Page, label = 'conversation'): P
     return reached;
 }
 
+const THREAD_PANEL = '.conversation-panel';
+
+/**
+ * Waits until the thread has content and stops growing. The panel is on the page
+ * for a moment before its messages are, and reading it then looks exactly like a
+ * conversation with nothing in it. Best effort: an empty thread just times out.
+ */
+async function waitForThreadContent(page: Page, maxWait = 20000): Promise<void> {
+    const deadline = Date.now() + maxWait;
+    let lastHeight = -1;
+    let stableRounds = 0;
+    while (Date.now() < deadline) {
+        const height = await page
+            .evaluate((sel) => {
+                const panel = document.querySelector<HTMLElement>(sel);
+                return panel && panel.innerText.trim() ? panel.scrollHeight : 0;
+            }, THREAD_PANEL)
+            .catch(() => 0);
+        stableRounds = height > 0 && height === lastHeight ? stableRounds + 1 : 0;
+        if (stableRounds >= 3) return;
+        lastHeight = height;
+        await page.waitForTimeout(400);
+    }
+    log.warning(`Conversation still empty or changing after ${maxWait / 1000}s, continuing.`);
+}
+
 /**
  * Waits for the conversation to exist and returns its scroll container, if any.
  * Whether the thread SCROLLS is a separate question from whether it loaded: a
@@ -668,7 +709,12 @@ async function waitForConversation(
         await page.waitForTimeout(1000);
     }
 
-    return { present: panelPresent || !!container?.ok, container };
+    const present = panelPresent || !!container?.ok;
+    if (present) {
+        await waitForThreadContent(page);
+        container = await conversationScroll(page, 'measure');
+    }
+    return { present, container };
 }
 
 /**
@@ -876,15 +922,234 @@ async function loadSubAccount(page: Page, url: string): Promise<void> {
     }
 }
 
+// Visible only on a contact's own page (the dashboard and contact list lack it).
+const CONTACT_PANEL = '.conversation-panel, [class*="conversation-panel"], .chat-content, [class*="chat-content"], .conversation-body';
+
+// --- Lead lookup: contact ID first, then phone, then name ---
+
+type LookupMethod = 'contactId' | 'phone' | 'name';
+
+interface LeadLookup {
+    contactId: string | null;
+    // Digits only, without the leading US "1".
+    phoneDigits: string | null;
+    // null when the name is missing or a placeholder such as "There".
+    name: string | null;
+    method: LookupMethod | null;
+    contactUrl: string | null;
+}
+
+// Added to every dataset item, whatever the outcome.
+interface LookupFields {
+    lookupMethod: LookupMethod | null;
+    contactUrl: string | null;
+    contactId: string | null;
+    phone: string | null;
+    searchHint: string | null;
+}
+
+// What the CRM and the n8n workflow put in the name when they have no real one.
+const PLACEHOLDER_NAMES = new Set([
+    'there',
+    'lead',
+    'new lead',
+    'unknown',
+    'unknown lead',
+    'no name',
+    'n/a',
+    'na',
+    'none',
+    'null',
+    'undefined',
+]);
+
+const cleanText = (value: unknown) => (value === null || value === undefined ? '' : String(value).trim());
+
+function usableName(value: unknown): string | null {
+    const name = cleanText(value);
+    return name && !PLACEHOLDER_NAMES.has(normalizeName(name)) ? name : null;
+}
+
+function normalizePhone(value: unknown): string | null {
+    let digits = cleanText(value).replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('1')) digits = digits.slice(1);
+    return digits.length >= 7 ? digits : null;
+}
+
+const formatPhone = (digits: string) =>
+    digits.length === 10 ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : digits;
+
+function buildContactUrl(subAccountUrl: string, contactId: string): string | null {
+    try {
+        const url = new URL(subAccountUrl);
+        const locationId = url.pathname.match(/\/location\/([A-Za-z0-9]+)/)?.[1];
+        return locationId ? `${url.origin}/v2/location/${locationId}/contacts/detail/${contactId}` : null;
+    } catch {
+        return null;
+    }
+}
+
+const contactIdFromUrl = (url: string) => url.match(/\/contacts\/detail\/([A-Za-z0-9]+)/)?.[1] ?? null;
+
+function parseLead(input: ActorInput | null): LeadLookup {
+    const rawId = cleanText(input?.contactId);
+    const contactId = /^[A-Za-z0-9]{15,30}$/.test(rawId) ? rawId : null;
+    if (rawId && !contactId) log.warning(`Ignoring contactId "${rawId}": expected 15-30 letters/digits.`);
+    return {
+        contactId,
+        phoneDigits: normalizePhone(input?.phone),
+        name: usableName(input?.leadName),
+        method: null,
+        contactUrl: contactId ? buildContactUrl(cleanText(input?.subAccountUrl), contactId) : null,
+    };
+}
+
+function lookupFields(lead: LeadLookup, input: ActorInput | null): LookupFields {
+    let searchHint: string | null = null;
+    if (lead.phoneDigits) {
+        searchHint = `You can search for this lead in GHL with ${formatPhone(lead.phoneDigits)}`;
+    } else if (lead.name) {
+        searchHint = `You can search for this lead in GHL by name: ${lead.name}`;
+    }
+    return {
+        lookupMethod: lead.method,
+        contactUrl: lead.contactUrl,
+        // The contact that was actually opened; until one is, the ID that was asked for.
+        contactId: (lead.method && lead.contactUrl && contactIdFromUrl(lead.contactUrl)) || lead.contactId,
+        phone: cleanText(input?.phone) || null,
+        searchHint,
+    };
+}
+
+function notFoundError(lead: LeadLookup): string {
+    if (lead.name) return `Lead "${lead.name}" not found in search.`;
+    const tried = [
+        lead.contactId && `contactId ${lead.contactId}`,
+        lead.phoneDigits && `phone ${formatPhone(lead.phoneDigits)}`,
+    ].filter(Boolean);
+    return `Lead not found (tried ${tried.join(', ')}).`;
+}
+
+const CONTACT_PANEL_TIMEOUT_MS = 30000;
+const CONTACT_NOT_FOUND = /contact (was |is |could )?not (be )?found|contact (does not|doesn't) exist|no contact found/i;
+
+/** Opens the contact page directly. Returns false when GHL has no such contact in this sub-account. */
+async function openByContactId(page: Page, contactId: string, contactUrl: string): Promise<boolean> {
+    log.info(`Opening contact by ID: ${contactUrl}`);
+    await loadSubAccount(page, contactUrl);
+
+    const deadline = Date.now() + CONTACT_PANEL_TIMEOUT_MS;
+    let steadyRounds = 0;
+    while (Date.now() < deadline) {
+        if (contactIdFromUrl(page.url()) !== contactId) {
+            log.warning(`GHL redirected away from contact ${contactId} (now at ${page.url()}).`);
+            return false;
+        }
+        const notFound = page.getByText(CONTACT_NOT_FOUND).filter({ visible: true });
+        if ((await notFound.count().catch(() => 0)) > 0) {
+            log.warning(`GHL says contact ${contactId} was not found.`);
+            return false;
+        }
+        const panels = page.locator(CONTACT_PANEL).filter({ visible: true });
+        const panelVisible = (await panels.count().catch(() => 0)) > 0;
+        // The redirect away from a bad ID is client-side and lands after the page
+        // first renders, so the panel has to hold before the contact counts as open.
+        steadyRounds = panelVisible ? steadyRounds + 1 : 0;
+        if (steadyRounds >= 4) {
+            log.info(`Contact page opened: ${page.url()}`);
+            return true;
+        }
+        await page.waitForTimeout(500);
+    }
+    log.warning(`No conversation panel for contact ${contactId} after ${CONTACT_PANEL_TIMEOUT_MS / 1000}s.`);
+    return false;
+}
+
+async function searchByPhone(page: Page, digits: string, name: string | null): Promise<boolean> {
+    const { titles } = await searchContacts(page, digits, 'phone number');
+    if (titles.length === 0) {
+        log.warning(`No contact results for phone ${digits}.`);
+        return false;
+    }
+    let idx = 0;
+    if (titles.length > 1) {
+        if (!name) {
+            log.warning(`${titles.length} contacts match phone ${digits} and there is no name to choose by, not guessing.`);
+            return false;
+        }
+        idx = pickBestResult(titles, name);
+        if (idx === -1) {
+            log.warning(`${titles.length} contacts match phone ${digits} but none is named "${name}", not guessing.`);
+            return false;
+        }
+    }
+    log.info(`Phone match at index ${idx}: "${titles[idx]}"`);
+    await clickSearchResult(page, titles, idx);
+    return true;
+}
+
+/** Back to a clean dashboard, so a failed lookup leaves nothing behind for the next one. */
+async function reloadDashboard(page: Page, subAccountUrl: string): Promise<void> {
+    await loadSubAccount(page, subAccountUrl);
+    await page.waitForSelector(SEARCH_OPENER, { state: 'visible', timeout: 45000 });
+}
+
+/** Tries contact ID, then phone, then name. The first one that opens a contact wins. */
+async function openLead(page: Page, lead: LeadLookup, subAccountUrl: string): Promise<boolean> {
+    const { contactId, phoneDigits, name } = lead;
+    const contactUrl = contactId ? buildContactUrl(subAccountUrl, contactId) : null;
+    const opened = (method: LookupMethod) => {
+        lead.method = method;
+        lead.contactUrl = page.url();
+        log.info(`Lead opened via ${method}.`);
+        return true;
+    };
+
+    if (contactId && !contactUrl) {
+        log.warning(`Cannot open contact ${contactId} directly: no location ID in ${subAccountUrl}.`);
+    }
+    if (contactId && contactUrl) {
+        try {
+            if (await openByContactId(page, contactId, contactUrl)) return opened('contactId');
+            lead.contactUrl = null;
+        } catch (err) {
+            // A page that would not load says nothing about the contact. With nothing
+            // else to try, let the caller reload and retry instead of "not found".
+            if (!phoneDigits && !name) throw err;
+            log.warning(`Contact page did not load: ${errorMessage(err)}`);
+        }
+        if (phoneDigits || name) {
+            log.info(`Falling back to ${phoneDigits ? 'phone' : 'name'} search...`);
+            await reloadDashboard(page, subAccountUrl);
+        }
+    }
+
+    if (phoneDigits) {
+        if (await searchByPhone(page, phoneDigits, name)) return opened('phone');
+        if (name) {
+            log.info('Falling back to name search...');
+            await reloadDashboard(page, subAccountUrl);
+        }
+    }
+
+    if (name && (await searchAndClickLead(page, name))) return opened('name');
+    return false;
+}
+
 // One full pass: load the sub-account, check auth, wait for the dashboard, find
 // the lead, then the call and its screenshot. Returns the output instead of
 // pushing it. Throws when something breaks, so the caller can reload and retry.
 async function runAttempt(
     page: Page,
     input: ActorInput,
+    lead: LeadLookup,
     attemptNo: number,
     progress: AttemptProgress,
 ): Promise<RunResult> {
+    // Forget what an earlier attempt opened: the result must describe this one.
+    lead.method = null;
+    lead.contactUrl = lead.contactId ? buildContactUrl(input.subAccountUrl, lead.contactId) : null;
+
     log.info(
         attemptNo === 1
             ? 'Navigating to sub-account...'
@@ -941,7 +1206,7 @@ async function runAttempt(
         }
         return {
             leadFound: false,
-            leadName: input.leadName,
+            leadName: input.leadName ?? '',
             callFound: false,
             duration: null,
             durationSeconds: 0,
@@ -970,11 +1235,11 @@ async function runAttempt(
     }
     progress.dashboardLoaded = true;
 
-    const leadFound = await searchAndClickLead(page, input.leadName);
+    const leadFound = await openLead(page, lead, input.subAccountUrl);
 
     const output: ActorOutput = {
         leadFound,
-        leadName: input.leadName,
+        leadName: input.leadName ?? '',
         callFound: false,
         duration: null,
         durationSeconds: 0,
@@ -989,10 +1254,10 @@ async function runAttempt(
                 screenshotUrl: null,
                 format: 'jpeg',
                 sizeBytes: 0,
-                error: `Lead "${input.leadName}" not found in search.`,
+                error: notFoundError(lead),
             };
         }
-        output.error = `Lead "${input.leadName}" not found in search.`;
+        output.error = notFoundError(lead);
         log.info(output.error);
         return output;
     }
@@ -1106,6 +1371,8 @@ if (input?.loginMode) {
     await Actor.exit();
 }
 
+const lead = parseLead(input);
+
 let context: BrowserContext | null = null;
 let page: Page | null = null;
 let result: RunResult | null = null;
@@ -1114,13 +1381,17 @@ let result: RunResult | null = null;
 // the n8n workflow then only sees "crashed". Always push exactly one dataset
 // item, always close the browser, always exit 0.
 try {
-    if (!input?.subAccountUrl || !input?.leadName) {
-        throw new Error('Input must contain "subAccountUrl" and "leadName"');
+    if (!input?.subAccountUrl || !(lead.contactId || lead.phoneDigits || lead.name)) {
+        throw new Error(
+            'Input must contain "subAccountUrl" and at least one of "contactId", "phone" or a real "leadName"',
+        );
     }
 
     log.info('Starting Unscheduled Call Complete automation', {
         url: input.subAccountUrl,
-        leadName: input.leadName,
+        contactId: lead.contactId,
+        phone: lead.phoneDigits,
+        leadName: lead.name,
     });
 
     const browser = await getContext(input);
@@ -1153,7 +1424,7 @@ try {
 
         const progress: AttemptProgress = { dashboardLoaded: false };
         try {
-            result = await runAttempt(page, input, attemptNo, progress);
+            result = await runAttempt(page, input, lead, attemptNo, progress);
             break;
         } catch (err) {
             lastError = err;
@@ -1179,19 +1450,18 @@ try {
     result = await buildFallbackResult(page, input ?? null, `ACTOR_ERROR: ${errorMessage(err)}`);
 } finally {
     try {
-        await Actor.pushData(
-            result ??
-                ({
-                    leadFound: false,
-                    leadName: input?.leadName ?? '',
-                    callFound: false,
-                    duration: null,
-                    durationSeconds: 0,
-                    meetsThreshold: false,
-                    screenshotUrl: null,
-                    error: 'ACTOR_ERROR: run ended without a result',
-                } satisfies ActorOutput),
-        );
+        const outcome: RunResult = result ?? {
+            leadFound: false,
+            leadName: input?.leadName ?? '',
+            callFound: false,
+            duration: null,
+            durationSeconds: 0,
+            meetsThreshold: false,
+            screenshotUrl: null,
+            error: 'ACTOR_ERROR: run ended without a result',
+        };
+        // Added here, once, so every outcome carries the lookup fields.
+        await Actor.pushData({ ...outcome, ...lookupFields(lead, input) });
     } catch (err) {
         log.error(`Could not push the result to the dataset: ${errorMessage(err)}`);
     }

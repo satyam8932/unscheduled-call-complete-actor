@@ -10,11 +10,26 @@
             "description": "Full URL of the GHL sub-account dashboard",
             "editor": "textfield"
         },
+        "contactId": {
+            "title": "Contact ID",
+            "type": "string",
+            "description": "GHL contact ID (15-30 letters/digits). Tried first: opens the contact page directly.",
+            "editor": "textfield",
+            "nullable": true
+        },
+        "phone": {
+            "title": "Phone",
+            "type": "string",
+            "description": "Lead phone number in any format. Tried second, through global search.",
+            "editor": "textfield",
+            "nullable": true
+        },
         "leadName": {
             "title": "Lead Name",
             "type": "string",
-            "description": "Name of the lead to search for in global search",
-            "editor": "textfield"
+            "description": "Name of the lead. Used when contactId and phone are missing or do not open a contact, and to choose between several contacts sharing a phone. Placeholders such as \"There\" are ignored.",
+            "editor": "textfield",
+            "nullable": true
         },
         "storageState": {
             "title": "Storage State",
@@ -44,5 +59,5 @@
             "editor": "checkbox"
         }
     },
-    "required": ["subAccountUrl", "leadName"]
+    "required": ["subAccountUrl"]
 }
