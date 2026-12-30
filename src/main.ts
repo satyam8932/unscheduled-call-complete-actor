@@ -207,6 +207,12 @@ async function openGlobalSearch(page: Page): Promise<void> {
     );
 }
 
+interface SearchSnapshot {
+    // GHL's explicit "No results" message, not just an empty list.
+    noResults: boolean;
+    titles: string[];
+}
+
 /**
  * Reads the visible result rows once they stop changing. The popup re-renders
  * while the query debounces and again after a pill is clicked, so a single
@@ -214,11 +220,11 @@ async function openGlobalSearch(page: Page): Promise<void> {
  * Contact rows are preferred: in the "All" tab they sit in a group labelled
  * "Contacts", and after the Contacts pill is selected they are the only rows.
  */
-async function readStableResults(page: Page, timeoutMs = 15000): Promise<string[]> {
+async function readStableResults(page: Page, timeoutMs = 15000): Promise<SearchSnapshot> {
     const deadline = Date.now() + timeoutMs;
     let last = '';
     let stableRounds = 0;
-    let snapshot = { noResults: false, titles: [] as string[] };
+    let snapshot: SearchSnapshot = { noResults: false, titles: [] };
 
     while (Date.now() < deadline) {
         snapshot = await page
@@ -252,16 +258,16 @@ async function readStableResults(page: Page, timeoutMs = 15000): Promise<string[
             // hold for a few rounds before it counts as "lead not found".
             if (snapshot.noResults && stableRounds >= 3) {
                 log.info('Search shows "No results".');
-                return [];
+                return snapshot;
             }
-            if (stableRounds >= 2 && (snapshot.titles.length > 0 || stableRounds >= 6)) return snapshot.titles;
+            if (stableRounds >= 2 && (snapshot.titles.length > 0 || stableRounds >= 6)) return snapshot;
         } else {
             stableRounds = 0;
             last = key;
         }
         await page.waitForTimeout(500);
     }
-    return snapshot.titles;
+    return snapshot;
 }
 
 /** Same scoping as readStableResults, as a locator so rows can be clicked. */
@@ -320,36 +326,60 @@ function pickBestResult(titles: string[], leadName: string): number {
     return -1;
 }
 
-/** Types a query into global search, selects the Contacts pill and reads the contact rows. */
-async function searchContacts(
-    page: Page,
-    query: string,
-    label: string,
-): Promise<{ titles: string[]; pillSelected: boolean }> {
-    await page.waitForTimeout(1000);
-    await openGlobalSearch(page);
+const SEARCH_TRIES = 3;
 
-    log.info(`Search popup visible, typing ${label}...`);
-    const input = page.locator(SEARCH_INPUT).first();
-    await input.click();
-    await input.fill('');
-    await page.keyboard.type(query, { delay: 30 });
+/**
+ * Types a query into global search, selects the Contacts pill and reads the
+ * contact rows. GHL sometimes reloads the dashboard by itself just after it
+ * opens, which closes the popup mid-search and looks like an empty result. So an
+ * empty list only counts when GHL says "No results"; otherwise search again.
+ */
+async function searchContacts(page: Page, query: string, label: string): Promise<string[]> {
+    for (let tryNo = 1; tryNo <= SEARCH_TRIES; tryNo++) {
+        let reloaded = false;
+        const onReload = () => {
+            reloaded = true;
+        };
+        page.on('domcontentloaded', onReload);
+        try {
+            await page.waitForTimeout(1000);
+            await openGlobalSearch(page);
 
-    log.info('Waiting for search results...');
-    await page.waitForTimeout(1500);
-    const pillSelected = await selectContactsPill(page);
+            log.info(`Search popup visible, typing ${label}...`);
+            const input = page.locator(SEARCH_INPUT).first();
+            // A reload before this point is harmless: the popup is open on the new page.
+            reloaded = false;
+            await input.click({ timeout: 10000 });
+            await input.fill('', { timeout: 10000 });
+            await page.keyboard.type(query, { delay: 30 });
 
-    const titles = await readStableResults(page);
-    titles.forEach((t, i) => log.info(`Search result [${i}]: "${t.substring(0, 60)}"`));
-    return { titles, pillSelected };
+            log.info('Waiting for search results...');
+            await page.waitForTimeout(1500);
+            await selectContactsPill(page);
+
+            const { titles, noResults } = await readStableResults(page);
+            if (!reloaded && (titles.length > 0 || noResults)) {
+                titles.forEach((t, i) => log.info(`Search result [${i}]: "${t.substring(0, 60)}"`));
+                return titles;
+            }
+            log.warning(
+                `Search try ${tryNo}/${SEARCH_TRIES} was inconclusive (${reloaded ? 'the page reloaded' : 'no rows and no "No results" message'}).`,
+            );
+        } catch (err) {
+            if (!reloaded) throw err;
+            log.warning(`Search try ${tryNo}/${SEARCH_TRIES} was cut off by a page reload.`);
+        } finally {
+            page.off('domcontentloaded', onReload);
+        }
+    }
+    throw new Error(`Search for the ${label} gave no usable answer after ${SEARCH_TRIES} tries.`);
 }
 
 async function searchAndClickLead(page: Page, leadName: string): Promise<boolean> {
-    const { titles, pillSelected } = await searchContacts(page, leadName, 'lead name');
+    const titles = await searchContacts(page, leadName, 'lead name');
 
     if (titles.length === 0) {
-        const note = pillSelected ? '' : ' (Contacts pill not selected)';
-        log.warning(`Lead not found: "${leadName}" — no contact results${note}.`);
+        log.warning(`Lead not found: "${leadName}" — no contact results.`);
         return false;
     }
 
@@ -1066,7 +1096,7 @@ async function openByContactId(page: Page, contactId: string, contactUrl: string
 }
 
 async function searchByPhone(page: Page, digits: string, name: string | null): Promise<boolean> {
-    const { titles } = await searchContacts(page, digits, 'phone number');
+    const titles = await searchContacts(page, digits, 'phone number');
     if (titles.length === 0) {
         log.warning(`No contact results for phone ${digits}.`);
         return false;
@@ -1125,7 +1155,12 @@ async function openLead(page: Page, lead: LeadLookup, subAccountUrl: string): Pr
     }
 
     if (phoneDigits) {
-        if (await searchByPhone(page, phoneDigits, name)) return opened('phone');
+        try {
+            if (await searchByPhone(page, phoneDigits, name)) return opened('phone');
+        } catch (err) {
+            if (!name) throw err;
+            log.warning(`Phone search failed: ${errorMessage(err)}`);
+        }
         if (name) {
             log.info('Falling back to name search...');
             await reloadDashboard(page, subAccountUrl);
