@@ -49,6 +49,40 @@ const DURATION_THRESHOLD_SECONDS = 300;
 const SCROLL_CONTAINER_ATTR = 'data-call-scroll-container';
 const BOTTOM_TOLERANCE_PX = 8;
 
+// --- Time budget and timing logs ---
+
+// Every run must finish within 300s: Apify's run timeout and the limit of its sync API.
+const RUN_LIMIT_MS = 300000;
+// Kept back for the fallback picture, the dataset push and shutdown.
+const FINISH_MARGIN_MS = 25000;
+// About what a dashboard load plus a search needs.
+const FALLBACK_MIN_MS = 90000;
+
+let runStartedAt = Date.now();
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+
+/** One line per stage, so runs can be compared. */
+function logTiming(stage: string, stageStartedAt?: number): void {
+    const took = stageStartedAt === undefined ? '' : ` took ${seconds(Date.now() - stageStartedAt)},`;
+    log.info(`[timing] ${stage}:${took} ${seconds(Date.now() - runStartedAt)} into the run.`);
+}
+
+class OutOfTimeError extends Error {}
+
+/** Gives up on `work` at the deadline. Closing the browser afterwards stops what is still running. */
+async function finishBy<T>(deadline: number, work: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new OutOfTimeError('out of time')), Math.max(0, deadline - Date.now()));
+    });
+    try {
+        return await Promise.race([work, expired]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function retry<T>(fn: () => Promise<T>, { attempts = 3, delayMs = 1000, label = 'operation' } = {}): Promise<T> {
     for (let i = 0; i < attempts; i++) {
         try {
@@ -743,6 +777,7 @@ async function waitForConversation(
     if (present) {
         await waitForThreadContent(page);
         container = await conversationScroll(page, 'measure');
+        logTiming('conversation ready');
     }
     return { present, container };
 }
@@ -876,6 +911,7 @@ async function findCallCompleted(page: Page, alwaysScreenshot = false): Promise<
                 ? 'Call meets threshold, taking screenshot...'
                 : 'alwaysScreenshot is on, taking screenshot of a call under the threshold...',
         );
+        const shotStartedAt = Date.now();
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
                 if (attempt > 0) await page.waitForTimeout(2000);
@@ -893,6 +929,7 @@ async function findCallCompleted(page: Page, alwaysScreenshot = false): Promise<
                 await store.setValue('call-screenshot', screenshot, { contentType: 'image/jpeg' });
                 screenshotUrl = `https://api.apify.com/v2/key-value-stores/${store.id}/records/call-screenshot`;
                 log.info(`Screenshot saved: ${screenshotUrl}`);
+                logTiming('screenshot saved', shotStartedAt);
                 break;
             } catch (err: any) {
                 log.warning(`Screenshot attempt ${attempt + 1} failed: ${err.message}`);
@@ -906,8 +943,8 @@ async function findCallCompleted(page: Page, alwaysScreenshot = false): Promise<
 
 // --- Main execution ---
 
-// The n8n workflow stops waiting at 330s. Past this point a second full attempt
-// would not finish in time, so go straight to the fallback picture instead.
+// Past this point a second full attempt would not finish in time, so go straight to
+// the fallback picture instead.
 const RETRY_DEADLINE_MS = 230000;
 const MAX_ATTEMPTS = 2;
 const DASHBOARD_NOT_LOADED_ERROR =
@@ -916,7 +953,8 @@ const DASHBOARD_NOT_LOADED_ERROR =
 type RunResult = ActorOutput | ScreenshotOnlyOutput;
 
 interface AttemptProgress {
-    dashboardLoaded: boolean;
+    // GHL showed the dashboard or the contact page, so a later failure is not a loading one.
+    pageLoaded: boolean;
 }
 
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -1060,39 +1098,74 @@ function notFoundError(lead: LeadLookup): string {
     return `Lead not found (tried ${tried.join(', ')}).`;
 }
 
-const CONTACT_PANEL_TIMEOUT_MS = 30000;
+// The contact page is the only GHL load on this path, so it gets a full cold start.
+const CONTACT_PANEL_TIMEOUT_MS = 60000;
 const CONTACT_NOT_FOUND = /contact (was |is |could )?not (be )?found|contact (does not|doesn't) exist|no contact found/i;
 
-/** Opens the contact page directly. Returns false when GHL has no such contact in this sub-account. */
-async function openByContactId(page: Page, contactId: string, contactUrl: string): Promise<boolean> {
-    log.info(`Opening contact by ID: ${contactUrl}`);
-    await loadSubAccount(page, contactUrl);
+const LOGIN_SELECTOR =
+    'input[type="email"], input[type="password"], button:has-text("Login"), button:has-text("Sign in")';
+const loggedOutUrl = (url: string) => /[/?&](login|logout|oauth)(\/|$|[=&?])/.test(url);
 
-    const deadline = Date.now() + CONTACT_PANEL_TIMEOUT_MS;
+const anyVisible = async (page: Page, selector: string) =>
+    (await page
+        .locator(selector)
+        .filter({ visible: true })
+        .count()
+        .catch(() => 0)) > 0;
+
+/** After a redirect off the contact page: true when it ends on the sign-in form. */
+async function landedOnLogin(page: Page, maxWaitMs = 20000): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+        if (await anyVisible(page, SEARCH_OPENER)) return false;
+        if (loggedOutUrl(page.url()) || (await anyVisible(page, LOGIN_SELECTOR))) return true;
+        await page.waitForTimeout(500).catch(() => {
+            /* page may be mid-navigation */
+        });
+    }
+    return false;
+}
+
+type DirectResult = 'opened' | 'login' | 'unusable';
+
+/**
+ * Goes straight to the contact page as the run's first load; the session cookies are
+ * already in the context. 'unusable' means this contact cannot be opened here, so
+ * search for the lead instead. Throws if the page never loads, so the caller retries.
+ */
+async function openByContactId(page: Page, contactId: string, contactUrl: string): Promise<DirectResult> {
+    log.info(`Opening contact by ID: ${contactUrl}`);
+    const loadStartedAt = Date.now();
+    await loadSubAccount(page, contactUrl);
+    logTiming('contact page load', loadStartedAt);
+
+    const waitStartedAt = Date.now();
+    const deadline = waitStartedAt + CONTACT_PANEL_TIMEOUT_MS;
     let steadyRounds = 0;
     while (Date.now() < deadline) {
+        // Only a password field counts here: the contact's own details include an email field.
+        if (loggedOutUrl(page.url()) || (await anyVisible(page, 'input[type="password"]'))) return 'login';
         if (contactIdFromUrl(page.url()) !== contactId) {
             log.warning(`GHL redirected away from contact ${contactId} (now at ${page.url()}).`);
-            return false;
+            return (await landedOnLogin(page)) ? 'login' : 'unusable';
         }
         const notFound = page.getByText(CONTACT_NOT_FOUND).filter({ visible: true });
         if ((await notFound.count().catch(() => 0)) > 0) {
             log.warning(`GHL says contact ${contactId} was not found.`);
-            return false;
+            return 'unusable';
         }
-        const panels = page.locator(CONTACT_PANEL).filter({ visible: true });
-        const panelVisible = (await panels.count().catch(() => 0)) > 0;
         // The redirect away from a bad ID is client-side and lands after the page
         // first renders, so the panel has to hold before the contact counts as open.
-        steadyRounds = panelVisible ? steadyRounds + 1 : 0;
+        steadyRounds = (await anyVisible(page, CONTACT_PANEL)) ? steadyRounds + 1 : 0;
         if (steadyRounds >= 4) {
+            logTiming('panel visible', waitStartedAt);
             log.info(`Contact page opened: ${page.url()}`);
-            return true;
+            return 'opened';
         }
         await page.waitForTimeout(500);
     }
     log.warning(`No conversation panel for contact ${contactId} after ${CONTACT_PANEL_TIMEOUT_MS / 1000}s.`);
-    return false;
+    return 'unusable';
 }
 
 async function searchByPhone(page: Page, digits: string, name: string | null): Promise<boolean> {
@@ -1124,35 +1197,76 @@ async function reloadDashboard(page: Page, subAccountUrl: string): Promise<void>
     await page.waitForSelector(SEARCH_OPENER, { state: 'visible', timeout: 45000 });
 }
 
-/** Tries contact ID, then phone, then name. The first one that opens a contact wins. */
-async function openLead(page: Page, lead: LeadLookup, subAccountUrl: string): Promise<boolean> {
-    const { contactId, phoneDigits, name } = lead;
-    const contactUrl = contactId ? buildContactUrl(subAccountUrl, contactId) : null;
+/** Loads the sub-account and waits for its dashboard. Throws if it never appears. */
+async function loadDashboard(page: Page, subAccountUrl: string): Promise<'ready' | 'login'> {
+    const startedAt = Date.now();
+    log.info('Navigating to sub-account...');
+    await loadSubAccount(page, subAccountUrl);
+
+    // Detect login/logout vs. dashboard by polling both outcomes instead of a
+    // single 5s check followed by a blind 90s x 2 dashboard wait. GHL's dead-
+    // session redirect is a CLIENT-SIDE navigation that fires after this page's
+    // own "load" event, and it can land on a URL like "/?logout=true" — logout
+    // as a query param, not a "/logout" path segment — so a single point-in-time
+    // check plus a narrow URL substring match both used to miss it and fall
+    // through into wasted minutes of timeouts. Polling with short, independent
+    // isVisible() checks (instead of one long-lived waitForSelector) also
+    // survives that mid-flight client-side redirect without erroring out.
+    async function detectAuthState(maxWaitMs: number): Promise<'dashboard' | 'login' | 'unknown'> {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+            const [hasDashboard, hasLogin] = await Promise.all([
+                page
+                    .locator(SEARCH_OPENER)
+                    .first()
+                    .isVisible()
+                    .catch(() => false),
+                page
+                    .locator(LOGIN_SELECTOR)
+                    .first()
+                    .isVisible()
+                    .catch(() => false),
+            ]);
+            if (hasDashboard) return 'dashboard';
+            if (hasLogin) return 'login';
+            await page.waitForTimeout(500).catch(() => {
+                /* page may be mid-navigation */
+            });
+        }
+        return loggedOutUrl(page.url()) ? 'login' : 'unknown';
+    }
+
+    const authState = await detectAuthState(20000);
+    if (authState === 'login') return 'login';
+
+    if (authState === 'unknown') {
+        // Genuinely ambiguous after 20s of polling — give the dashboard one more
+        // bounded wait. If it still isn't there, the caller reloads the page.
+        log.info('Auth state unclear after 20s — waiting up to 45s more for the dashboard.');
+        const visible = await page
+            .waitForSelector(SEARCH_OPENER, { state: 'visible', timeout: 45000 })
+            .then(
+                () => true,
+                () => false,
+            );
+        if (!visible) {
+            throw new Error(`DASHBOARD_NOT_LOADED: ${SEARCH_OPENER} was not visible after 65s (url: ${page.url()})`);
+        }
+    }
+    log.info('Dashboard loaded.');
+    logTiming('dashboard load', startedAt);
+    return 'ready';
+}
+
+/** Searches by phone, then by name, from a loaded dashboard. The first that opens a contact wins. */
+async function searchForLead(page: Page, lead: LeadLookup, subAccountUrl: string): Promise<boolean> {
+    const { phoneDigits, name } = lead;
     const opened = (method: LookupMethod) => {
         lead.method = method;
         lead.contactUrl = page.url();
         log.info(`Lead opened via ${method}.`);
         return true;
     };
-
-    if (contactId && !contactUrl) {
-        log.warning(`Cannot open contact ${contactId} directly: no location ID in ${subAccountUrl}.`);
-    }
-    if (contactId && contactUrl) {
-        try {
-            if (await openByContactId(page, contactId, contactUrl)) return opened('contactId');
-            lead.contactUrl = null;
-        } catch (err) {
-            // A page that would not load says nothing about the contact. With nothing
-            // else to try, let the caller reload and retry instead of "not found".
-            if (!phoneDigits && !name) throw err;
-            log.warning(`Contact page did not load: ${errorMessage(err)}`);
-        }
-        if (phoneDigits || name) {
-            log.info(`Falling back to ${phoneDigits ? 'phone' : 'name'} search...`);
-            await reloadDashboard(page, subAccountUrl);
-        }
-    }
 
     if (phoneDigits) {
         try {
@@ -1180,59 +1294,14 @@ async function runAttempt(
     lead: LeadLookup,
     attemptNo: number,
     progress: AttemptProgress,
+    deadline: number,
 ): Promise<RunResult> {
     // Forget what an earlier attempt opened: the result must describe this one.
     lead.method = null;
     lead.contactUrl = lead.contactId ? buildContactUrl(input.subAccountUrl, lead.contactId) : null;
+    const directUrl = lead.contactUrl;
 
-    log.info(
-        attemptNo === 1
-            ? 'Navigating to sub-account...'
-            : `Attempt ${attemptNo}: reloading the sub-account page from scratch...`,
-    );
-    await loadSubAccount(page, input.subAccountUrl);
-
-    // Detect login/logout vs. dashboard by polling both outcomes instead of a
-    // single 5s check followed by a blind 90s x 2 dashboard wait. GHL's dead-
-    // session redirect is a CLIENT-SIDE navigation that fires after this page's
-    // own "load" event, and it can land on a URL like "/?logout=true" — logout
-    // as a query param, not a "/logout" path segment — so a single point-in-time
-    // check plus a narrow URL substring match both used to miss it and fall
-    // through into wasted minutes of timeouts. Polling with short, independent
-    // isVisible() checks (instead of one long-lived waitForSelector) also
-    // survives that mid-flight client-side redirect without erroring out.
-    const dashboardSelector = '#globalSearchOpener';
-    const loginSelector =
-        'input[type="email"], input[type="password"], button:has-text("Login"), button:has-text("Sign in")';
-    const loggedOutUrl = (url: string) => /[/?&](login|logout|oauth)(\/|$|[=&?])/.test(url);
-
-    async function detectAuthState(maxWaitMs: number): Promise<'dashboard' | 'login' | 'unknown'> {
-        const deadline = Date.now() + maxWaitMs;
-        while (Date.now() < deadline) {
-            const [hasDashboard, hasLogin] = await Promise.all([
-                page
-                    .locator(dashboardSelector)
-                    .first()
-                    .isVisible()
-                    .catch(() => false),
-                page
-                    .locator(loginSelector)
-                    .first()
-                    .isVisible()
-                    .catch(() => false),
-            ]);
-            if (hasDashboard) return 'dashboard';
-            if (hasLogin) return 'login';
-            await page.waitForTimeout(500).catch(() => {
-                /* page may be mid-navigation */
-            });
-        }
-        return loggedOutUrl(page.url()) ? 'login' : 'unknown';
-    }
-
-    const authState = await detectAuthState(20000);
-
-    if (authState === 'login') {
+    const loginRequired = (): RunResult => {
         log.warning(`Session expired — login/logout detected (url: ${page.url()}).`);
         const loginError =
             'LOGIN_REQUIRED: Cookies expired. Run locally with loginMode=true to refresh storage-state.json';
@@ -1249,28 +1318,47 @@ async function runAttempt(
             screenshotUrl: null,
             error: loginError,
         };
-    }
+    };
 
-    if (authState === 'dashboard') {
-        log.info('Dashboard loaded.');
-    } else {
-        // Genuinely ambiguous after 20s of polling — give the dashboard one more
-        // bounded wait. If it still isn't there, the caller reloads the page.
-        log.info('Auth state unclear after 20s — waiting up to 45s more for the dashboard.');
-        const visible = await page
-            .waitForSelector(dashboardSelector, { state: 'visible', timeout: 45000 })
-            .then(
-                () => true,
-                () => false,
-            );
-        if (!visible) {
-            throw new Error(`DASHBOARD_NOT_LOADED: ${dashboardSelector} was not visible after 65s (url: ${page.url()})`);
+    if (attemptNo > 1) log.info(`Attempt ${attemptNo}: starting again from scratch on a fresh page...`);
+
+    let leadFound = false;
+
+    if (lead.contactId && directUrl) {
+        const direct = await openByContactId(page, lead.contactId, directUrl);
+        if (direct === 'login') return loginRequired();
+        if (direct === 'opened') {
+            leadFound = true;
+            progress.pageLoaded = true;
+            lead.method = 'contactId';
+            lead.contactUrl = page.url();
+            log.info('Lead opened via contactId.');
+        } else {
+            lead.contactUrl = null;
         }
-        log.info('Dashboard loaded.');
+    } else if (lead.contactId) {
+        log.warning(`Cannot open contact ${lead.contactId} directly: no location ID in ${input.subAccountUrl}.`);
     }
-    progress.dashboardLoaded = true;
 
-    const leadFound = await openLead(page, lead, input.subAccountUrl);
+    // The dashboard and its search: when there is no contact page to go to, or it did
+    // not open and there is something else to search by.
+    if (!leadFound && (!directUrl || lead.phoneDigits || lead.name)) {
+        if (directUrl) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs < FALLBACK_MIN_MS) {
+                return buildFallbackResult(
+                    page,
+                    input,
+                    `ACTOR_ERROR: contact ${lead.contactId} did not open and there is not enough time left to search for the lead (${seconds(remainingMs)} left, needs about ${FALLBACK_MIN_MS / 1000}s).`,
+                );
+            }
+            logTiming('fallback start');
+            log.info(`Falling back to ${lead.phoneDigits ? 'phone' : 'name'} search...`);
+        }
+        if ((await loadDashboard(page, input.subAccountUrl)) === 'login') return loginRequired();
+        progress.pageLoaded = true;
+        leadFound = await searchForLead(page, lead, input.subAccountUrl);
+    }
 
     const output: ActorOutput = {
         leadFound,
@@ -1319,6 +1407,7 @@ async function runAttempt(
 
         let screenshotUrl: string | null = null;
         let sizeBytes = 0;
+        const shotStartedAt = Date.now();
         try {
             const screenshot = await page.screenshot({ type: 'jpeg', quality: 75, timeout: 30000 });
             sizeBytes = screenshot.length;
@@ -1326,6 +1415,7 @@ async function runAttempt(
             await store.setValue('conversation-screenshot', screenshot, { contentType: 'image/jpeg' });
             screenshotUrl = `https://api.apify.com/v2/key-value-stores/${store.id}/records/conversation-screenshot`;
             log.info(`Screenshot saved: ${screenshotUrl} (${sizeBytes} bytes)`);
+            logTiming('screenshot saved', shotStartedAt);
         } catch (err: any) {
             log.warning(`Screenshot failed: ${err.message}`);
         }
@@ -1363,11 +1453,12 @@ async function captureFallbackScreenshot(page: Page | null): Promise<{ url: stri
             log.warning('No open page to capture for the fallback picture.');
             return { url: null, sizeBytes: 0 };
         }
-        const screenshot = await page.screenshot({ type: 'jpeg', quality: 75, timeout: 30000 });
+        const screenshot = await page.screenshot({ type: 'jpeg', quality: 75, timeout: 15000 });
         const store = await Actor.openKeyValueStore();
         await store.setValue('page-fallback', screenshot, { contentType: 'image/jpeg' });
         const url = `https://api.apify.com/v2/key-value-stores/${store.id}/records/page-fallback`;
         log.info(`Fallback screenshot saved: ${url}`);
+        logTiming('screenshot saved');
         return { url, sizeBytes: screenshot.length };
     } catch (err) {
         log.warning(`Fallback screenshot failed: ${errorMessage(err)}`);
@@ -1397,7 +1488,10 @@ async function buildFallbackResult(page: Page | null, input: ActorInput | null, 
 }
 
 await Actor.init();
-const runStartedAt = Date.now();
+runStartedAt = Date.now();
+// Apify's own kill time applies too, if the run was started with a shorter timeout.
+const runDeadline =
+    Math.min(runStartedAt + RUN_LIMIT_MS, Actor.getEnv().timeoutAt?.getTime() ?? Infinity) - FINISH_MARGIN_MS;
 
 const input = await Actor.getInput<ActorInput>();
 
@@ -1439,7 +1533,8 @@ try {
     page = browser.persistent ? context.pages()[0] || (await context.newPage()) : await context.newPage();
 
     let lastError: unknown = null;
-    let dashboardLoaded = false;
+    let pageLoaded = false;
+    let outOfTime = false;
 
     for (let attemptNo = 1; attemptNo <= MAX_ATTEMPTS; attemptNo++) {
         if (attemptNo > 1) {
@@ -1450,20 +1545,35 @@ try {
                 );
                 break;
             }
-            if (page.isClosed()) page = await context.newPage();
+            // A fresh page, so nothing of the failed attempt carries over.
+            const failedPage = page;
+            page = await context.newPage();
+            if (!browser.persistent) await failedPage.close().catch(() => {});
             // Give the network and any Chrome error page a moment to settle.
             await page.waitForTimeout(3000).catch(() => {
                 /* page may be mid-navigation */
             });
         }
 
-        const progress: AttemptProgress = { dashboardLoaded: false };
+        const progress: AttemptProgress = { pageLoaded: false };
+        // A copy, so an attempt abandoned at the deadline cannot change the reported lead later.
+        const attemptLead = { ...lead };
         try {
-            result = await runAttempt(page, input, lead, attemptNo, progress);
+            result = await finishBy(
+                runDeadline,
+                runAttempt(page, input, attemptLead, attemptNo, progress, runDeadline),
+            );
+            Object.assign(lead, attemptLead);
             break;
         } catch (err) {
+            Object.assign(lead, attemptLead);
+            if (err instanceof OutOfTimeError) {
+                outOfTime = true;
+                log.error(`Out of time ${seconds(Date.now() - runStartedAt)} into the run, stopping.`);
+                break;
+            }
             lastError = err;
-            dashboardLoaded = progress.dashboardLoaded;
+            pageLoaded = progress.pageLoaded;
             const pageTitle = await page.title().catch(() => '(unavailable)');
             log.error(`Attempt ${attemptNo}/${MAX_ATTEMPTS} failed: ${errorMessage(err)}`, {
                 pageUrl: safePageUrl(page),
@@ -1476,7 +1586,11 @@ try {
         result = await buildFallbackResult(
             page,
             input,
-            dashboardLoaded ? `ACTOR_ERROR: ${errorMessage(lastError)}` : DASHBOARD_NOT_LOADED_ERROR,
+            outOfTime
+                ? `ACTOR_ERROR: stopped after ${seconds(Date.now() - runStartedAt)} to finish within the ${RUN_LIMIT_MS / 1000}s limit.`
+                : pageLoaded
+                  ? `ACTOR_ERROR: ${errorMessage(lastError)}`
+                  : DASHBOARD_NOT_LOADED_ERROR,
         );
     }
 } catch (err) {

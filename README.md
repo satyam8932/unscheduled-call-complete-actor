@@ -59,8 +59,9 @@ Cloud requires `storageState` field with full cookie JSON.
 ## Deploy
 
 ```bash
-APIFY_TOKEN=your_token apify push --force
-apify builds add-tag -b BUILD_ID -t latest
+APIFY_TOKEN=your_token apify push --build-tag candidate --force   # "latest" is untouched
+# test: start a run with ?build=<new build number>
+apify builds add-tag -b BUILD_ID -t latest                        # promote
 ```
 
 ## Input
@@ -100,18 +101,23 @@ apify builds add-tag -b BUILD_ID -t latest
 
 The first lookup that opens a contact wins, and `lookupMethod` says which one it was (`null` if none did):
 
-1. **contactId**: opens `/v2/location/<locationId>/contacts/detail/<contactId>` directly. Falls back if GHL redirects away from that ID, says the contact was not found, or shows no conversation panel within 30s.
-2. **phone**: searches the digits (without a leading US "1") in global search, under Contacts. A single result is opened. With several, `leadName` picks one; without a usable name the actor does not guess.
+1. **contactId**: the run's first page load is the contact page itself, `/v2/location/<locationId>/contacts/detail/<contactId>` (no dashboard), with up to 60s for the conversation panel. A sign-in form there returns `LOGIN_REQUIRED`. Falls back to the dashboard search if GHL redirects away from that ID, says the contact was not found, or shows no panel in time. The location ID comes from `subAccountUrl`.
+2. **phone**: loads the dashboard, then searches the digits (without a leading US "1") in global search, under Contacts. A single result is opened. With several, `leadName` picks one; without a usable name the actor does not guess.
 3. **leadName**: the name search. Sending only `subAccountUrl`, `leadName` and `storageState` still works as before.
 
 The last five output fields are on every result, including "not found", login errors and the fallback. `searchHint` uses the phone, or the name when there is no phone. `contactUrl` is the contact that was opened; on a login error or a page that would not load it is the link built from `contactId`, and it is `null` when that contact was not found.
+
+### Timing logs
+
+Lines starting with `[timing]` give how long each stage took and how far into the run it ended: contact page load, panel visible, fallback start, dashboard load, conversation ready, screenshot saved.
 
 ### When GHL won't load (fallback)
 
 The actor never crashes. Each run always pushes exactly one dataset item and exits with code 0, so Apify does not restart it.
 
-- If anything fails, the whole page is reloaded (`page.goto(subAccountUrl)`) and the full process runs once more from the start.
-- The retry is skipped if more than 230s have passed (the n8n workflow stops waiting at 330s).
+- If anything fails, the full process runs once more from the start on a fresh page (contact page first when there is a `contactId`).
+- The retry is skipped if more than 230s have passed.
+- Every run finishes within 300s. The dashboard search after a contact page that did not open is only started with about 90s left, and a run still working at 275s stops. Both return an `ACTOR_ERROR` with a picture of the page.
 - If the last attempt also fails, the actor saves a screenshot of whatever the page shows under the key `page-fallback` and returns it as `screenshotUrl`, with `leadFound: false`, the call fields cleared, and `pageUrl` set to the page's URL. The `error` is either:
   - `DASHBOARD_NOT_LOADED: ...` when the GHL dashboard never loaded, or
   - `ACTOR_ERROR: <original message>` when the dashboard loaded but something later broke (search, scroll, screenshot).
