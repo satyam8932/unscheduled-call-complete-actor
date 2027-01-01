@@ -101,7 +101,7 @@ apify builds add-tag -b BUILD_ID -t latest                        # promote
 
 The first lookup that opens a contact wins, and `lookupMethod` says which one it was (`null` if none did):
 
-1. **contactId**: the run's first page load is the contact page itself, `/v2/location/<locationId>/contacts/detail/<contactId>` (no dashboard), with up to 60s for the conversation panel. A sign-in form there returns `LOGIN_REQUIRED`. Falls back to the dashboard search if GHL redirects away from that ID, says the contact was not found, or shows no panel in time. The location ID comes from `subAccountUrl`.
+1. **contactId**: the run's first page load is the contact page itself, `/v2/location/<locationId>/contacts/detail/<contactId>` (no dashboard), with up to 60s for the conversation panel. A sign-in form there returns `LOGIN_REQUIRED`. Falls back to the dashboard search if GHL redirects away from that ID, says the contact was not found, or shows no panel in time. With nothing else to search by, a panel that never shows is retried once on a fresh page instead. The location ID comes from `subAccountUrl`.
 2. **phone**: loads the dashboard, then searches the digits (without a leading US "1") in global search, under Contacts. A single result is opened. With several, `leadName` picks one; without a usable name the actor does not guess.
 3. **leadName**: the name search. Sending only `subAccountUrl`, `leadName` and `storageState` still works as before.
 

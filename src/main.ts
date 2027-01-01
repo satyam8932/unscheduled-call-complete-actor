@@ -1126,12 +1126,13 @@ async function landedOnLogin(page: Page, maxWaitMs = 20000): Promise<boolean> {
     return false;
 }
 
-type DirectResult = 'opened' | 'login' | 'unusable';
+type DirectResult = 'opened' | 'login' | 'unusable' | 'stalled';
 
 /**
  * Goes straight to the contact page as the run's first load; the session cookies are
- * already in the context. 'unusable' means this contact cannot be opened here, so
- * search for the lead instead. Throws if the page never loads, so the caller retries.
+ * already in the context. 'unusable' means GHL has no such contact here; 'stalled' means
+ * the panel never showed, which says nothing about the contact. Throws if the page
+ * never loads, so the caller retries.
  */
 async function openByContactId(page: Page, contactId: string, contactUrl: string): Promise<DirectResult> {
     log.info(`Opening contact by ID: ${contactUrl}`);
@@ -1165,7 +1166,14 @@ async function openByContactId(page: Page, contactId: string, contactUrl: string
         await page.waitForTimeout(500);
     }
     log.warning(`No conversation panel for contact ${contactId} after ${CONTACT_PANEL_TIMEOUT_MS / 1000}s.`);
-    return 'unusable';
+    try {
+        const store = await Actor.openKeyValueStore();
+        const shot = await page.screenshot({ type: 'jpeg', quality: 50, timeout: 10000 });
+        await store.setValue('debug-no-panel', shot, { contentType: 'image/jpeg' });
+    } catch (err) {
+        log.warning(`Could not save a picture of the stalled page: ${errorMessage(err)}`);
+    }
+    return 'stalled';
 }
 
 async function searchByPhone(page: Page, digits: string, name: string | null): Promise<boolean> {
@@ -1333,6 +1341,9 @@ async function runAttempt(
             lead.method = 'contactId';
             lead.contactUrl = page.url();
             log.info('Lead opened via contactId.');
+        } else if (direct === 'stalled' && !lead.phoneDigits && !lead.name) {
+            // Nothing to search by, so a fresh page is the only other chance.
+            throw new Error(`No conversation panel on the contact page after ${CONTACT_PANEL_TIMEOUT_MS / 1000}s.`);
         } else {
             lead.contactUrl = null;
         }
